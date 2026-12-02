@@ -28,6 +28,11 @@ import { BleManager, Device } from "react-native-ble-plx";
 import { auth, database } from "../../firebaseConfig";
 import { logoutUser } from "../../Services/authService";
 
+import {
+  CameraView,
+  useCameraPermissions
+} from "expo-camera";
+
 // BLE UUIDs must match the ESP32 firmware.
 const WIFI_BLE_SERVICE_UUID =
   "7f510001-1b15-4f0f-9d3a-7c6e5b4a3210";
@@ -72,6 +77,21 @@ export default function ProfileScreen() {
   const [scanningDevices, setScanningDevices] = useState(false);
   const [sendingCredentials, setSendingCredentials] = useState(false);
 
+  // Keep the BLE connection alive while the Wi-Fi form is being used.
+  const [connectedDeviceId, setConnectedDeviceId] = useState<string | null>(null);
+  const [connectingDeviceId, setConnectingDeviceId] = useState<string | null>(null);
+  const connectedDeviceRef = useRef<Device | null>(null);
+  const disconnectSubscriptionRef = useRef<{ remove: () => void } | null>(null);
+
+  // QR Wi-Fi scanner
+const [cameraPermission, requestCameraPermission] =
+  useCameraPermissions();
+
+const [qrScannerVisible, setQrScannerVisible] =
+  useState(false);
+
+const qrHandledRef = useRef(false);
+
   // Translate dynamic messages using {name}.
   const translateName = (key: TranslationKey, name: string) =>
     t(key).replace("{name}", name);
@@ -87,18 +107,50 @@ export default function ProfileScreen() {
       }
 
       manager.stopDeviceScan();
+      disconnectSubscriptionRef.current?.remove();
+      disconnectSubscriptionRef.current = null;
+      connectedDeviceRef.current = null;
       manager.destroy();
       bleManagerRef.current = null;
     };
   }, []);
 
+  async function disconnectCurrentController() {
+    disconnectSubscriptionRef.current?.remove();
+    disconnectSubscriptionRef.current = null;
+
+    const device = connectedDeviceRef.current;
+    connectedDeviceRef.current = null;
+    setConnectedDeviceId(null);
+
+    if (device) {
+      try {
+        await device.cancelConnection();
+      } catch {
+        // The controller may already be disconnected.
+      }
+    }
+  }
+
   function openWifiConfiguration() {
+    void disconnectCurrentController();
     setWifiModalVisible(true);
     setNearbyDevices([]);
     setSelectedDevice(null);
+    setConnectedDeviceId(null);
+    setConnectingDeviceId(null);
     setWifiSSID("");
     setWifiPassword("");
     setShowWifiPassword(false);
+  }
+
+  async function closeWifiConfiguration() {
+    if (sendingCredentials) return;
+
+    setQrScannerVisible(false);
+    setWifiModalVisible(false);
+    setSelectedDevice(null);
+    await disconnectCurrentController();
   }
 
   async function requestBlePermissions() {
@@ -125,7 +177,7 @@ export default function ProfileScreen() {
   async function scanForControllers() {
     const manager = bleManagerRef.current;
 
-    if (!manager || scanningDevices) return;
+    if (!manager || scanningDevices || connectingDeviceId) return;
 
     try {
       const permissionsGranted = await requestBlePermissions();
@@ -152,6 +204,7 @@ export default function ProfileScreen() {
         clearTimeout(scanTimeoutRef.current);
       }
 
+      await disconnectCurrentController();
       manager.stopDeviceScan();
 
       setNearbyDevices([]);
@@ -199,14 +252,98 @@ export default function ProfileScreen() {
     }
   }
 
-  async function sendWifiCredentials() {
+  async function handleSelectController(device: Device) {
     const manager = bleManagerRef.current;
-    const ssid = wifiSSID.trim();
 
-    if (!selectedDevice) {
+    if (!manager || connectingDeviceId || sendingCredentials) return;
+
+    if (connectedDeviceRef.current?.id === device.id) {
+      try {
+        if (await connectedDeviceRef.current.isConnected()) return;
+      } catch {
+        // Continue and attempt a fresh connection.
+      }
+    }
+
+    let connection: Device | null = null;
+
+    try {
+      setConnectingDeviceId(device.id);
+      setSelectedDevice(device);
+      setWifiSSID("");
+      setWifiPassword("");
+      setConnectedDeviceId(null);
+      setQrScannerVisible(false);
+
+      manager.stopDeviceScan();
+      setScanningDevices(false);
+      if (scanTimeoutRef.current) {
+        clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
+      }
+
+      await disconnectCurrentController();
+
+      connection = await manager.connectToDevice(device.id, {
+        timeout: 15000,
+      });
+
+      await connection.discoverAllServicesAndCharacteristics();
+
+      connectedDeviceRef.current = connection;
+      setConnectedDeviceId(device.id);
+
+      disconnectSubscriptionRef.current = manager.onDeviceDisconnected(
+        device.id,
+        () => {
+          if (connectedDeviceRef.current?.id !== device.id) return;
+
+          connectedDeviceRef.current = null;
+          setConnectedDeviceId(null);
+          setSelectedDevice(null);
+          setQrScannerVisible(false);
+
+          Alert.alert(
+            "Controller disconnected",
+            "The BLE connection was lost. Please select the controller again."
+          );
+        }
+      );
+
+      Alert.alert(
+        "Controller connected",
+        `${device.name || device.localName || "ESP32 Controller"} is successfully connected.`
+      );
+    } catch (error: any) {
+      connectedDeviceRef.current = null;
+      setConnectedDeviceId(null);
+      setSelectedDevice(null);
+
+      if (connection) {
+        try {
+          await connection.cancelConnection();
+        } catch {
+          // Ignore cleanup errors after a failed connection attempt.
+        }
+      }
+
+      Alert.alert(
+        "Connection failed",
+        error?.message || "Unable to connect to the controller."
+      );
+    } finally {
+      setConnectingDeviceId(null);
+    }
+  }
+
+  async function sendWifiCredentials() {
+    const ssid = wifiSSID.trim();
+    const activeDevice = connectedDeviceRef.current;
+
+    if (!selectedDevice || !activeDevice || activeDevice.id !== selectedDevice.id) {
       Alert.alert(
         t("controllerRequired"),
-        t("selectControllerMessage")
+        "Please connect to a controller first."
       );
       return;
     }
@@ -219,19 +356,15 @@ export default function ProfileScreen() {
       return;
     }
 
-    if (!manager || sendingCredentials) return;
-
-    let connectedDevice: Device | null = null;
+    if (sendingCredentials) return;
 
     try {
       setSendingCredentials(true);
 
-      connectedDevice = await manager.connectToDevice(
-        selectedDevice.id,
-        { timeout: 15000 }
-      );
-
-      await connectedDevice.discoverAllServicesAndCharacteristics();
+      const stillConnected = await activeDevice.isConnected();
+      if (!stillConnected) {
+        throw new Error("The controller is no longer connected. Please select it again.");
+      }
 
       const payload = encode(
         JSON.stringify({
@@ -241,7 +374,7 @@ export default function ProfileScreen() {
         })
       );
 
-      await connectedDevice.writeCharacteristicWithResponseForService(
+      await activeDevice.writeCharacteristicWithResponseForService(
         WIFI_BLE_SERVICE_UUID,
         WIFI_BLE_CHARACTERISTIC_UUID,
         payload
@@ -253,24 +386,150 @@ export default function ProfileScreen() {
       );
 
       setWifiModalVisible(false);
+      setQrScannerVisible(false);
       setWifiPassword("");
+      setSelectedDevice(null);
+      await disconnectCurrentController();
     } catch (error: any) {
       Alert.alert(
         t("configurationFailed"),
         error?.message || t("configurationFailedMessage")
       );
     } finally {
-      if (connectedDevice) {
-        try {
-          await connectedDevice.cancelConnection();
-        } catch {
-          // The ESP32 may already have disconnected.
-        }
-      }
-
       setSendingCredentials(false);
     }
   }
+
+const parseWifiQRCode = (data: string) => {
+  if (typeof data !== "string" || !data.trim()) return null;
+
+  const cleaned = data.replace(/^\uFEFF/, "").trim();
+
+  // Standard Wi-Fi QR format: WIFI:T:WPA;S:SSID;P:PASSWORD;;
+  if (/^WIFI:/i.test(cleaned)) {
+    const content = cleaned.substring(5);
+    const parts: string[] = [];
+    let current = "";
+    let escaped = false;
+
+    for (const char of content) {
+      if (escaped) {
+        current += "\\" + char;
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === ";") {
+        parts.push(current);
+        current = "";
+      } else {
+        current += char;
+      }
+    }
+
+    if (escaped) current += "\\";
+    if (current) parts.push(current);
+
+    const fields: Record<string, string> = {};
+
+    for (const part of parts) {
+      const separator = part.indexOf(":");
+      if (separator < 0) continue;
+
+      const key = part.substring(0, separator).toUpperCase();
+      const rawValue = part.substring(separator + 1);
+      fields[key] = rawValue.replace(/\\([\\;,:"])/g, "$1");
+    }
+
+    const security = (fields.T || "nopass").toLowerCase();
+    if (!fields.S || (security !== "nopass" && !fields.P)) {
+      console.log("Invalid Wi-Fi QR fields:", {
+        hasSSID: Boolean(fields.S),
+        security,
+        hasPassword: Boolean(fields.P),
+      });
+      return null;
+    }
+
+    return {
+      ssid: fields.S,
+      password: fields.P || "",
+      security: fields.T || "nopass",
+    };
+  }
+
+  // Plain text fallback: SSID followed by password.
+  const match = cleaned.match(/^(.+?)\s+(\S+)$/);
+  if (match) {
+    return {
+      ssid: match[1].trim(),
+      password: match[2].trim(),
+      security: "WPA",
+    };
+  }
+
+  console.log("Unsupported QR format");
+  return null;
+};
+
+async function openWifiQRScanner() {
+  if (!connectedDeviceId || connectedDeviceId !== selectedDevice?.id) {
+    Alert.alert("Controller required", "Connect to a controller before scanning Wi-Fi credentials.");
+    return;
+  }
+
+  if (!cameraPermission?.granted) {
+    const permission = await requestCameraPermission();
+
+    if (!permission.granted) {
+      Alert.alert(
+        "Camera permission required",
+        "DARLINK needs camera access to scan Wi-Fi QR codes."
+      );
+      return;
+    }
+  }
+
+  qrHandledRef.current = false;
+  setQrScannerVisible(true);
+}
+
+function handleWifiQRScanned(result: { data: string; type?: string }) {
+  if (qrHandledRef.current) return;
+
+  qrHandledRef.current = true;
+
+  console.log("\n========== CAMERA DEBUG ==========");
+  console.log("Barcode type:", result.type);
+  console.log("QR payload length:", result.data.length);
+  console.log("==================================");
+
+  const credentials = parseWifiQRCode(result.data);
+
+  if (!credentials) {
+    console.log("QR PARSING FAILED");
+
+    qrHandledRef.current = false;
+
+    Alert.alert(
+      "Invalid QR Code",
+      "QR content could not be interpreted. Check the Metro logs for details."
+    );
+
+    return;
+  }
+
+  console.log("QR PARSING SUCCESSFUL");
+
+  setWifiSSID(credentials.ssid);
+  setWifiPassword(credentials.password);
+
+  setQrScannerVisible(false);
+
+  Alert.alert(
+    "Wi-Fi credentials detected",
+    `Network: ${credentials.ssid}`
+  );
+}
 
   // Firebase doors listener
   useEffect(() => {
@@ -799,9 +1058,7 @@ export default function ProfileScreen() {
           animationType="slide"
           statusBarTranslucent
           onRequestClose={() => {
-            if (!sendingCredentials) {
-              setWifiModalVisible(false);
-            }
+            void closeWifiConfiguration();
           }}
         >
           <KeyboardAvoidingView
@@ -865,7 +1122,8 @@ export default function ProfileScreen() {
                             styles.deviceRow,
                             selected && styles.deviceRowSelected,
                           ]}
-                          onPress={() => setSelectedDevice(device)}
+                          onPress={() => handleSelectController(device)}
+                          disabled={connectingDeviceId !== null || sendingCredentials}
                         >
                           <View style={styles.deviceTextBlock}>
                             <Text style={styles.deviceName}>
@@ -880,7 +1138,13 @@ export default function ProfileScreen() {
                           </View>
 
                           <Text style={styles.deviceSelectText}>
-                            {selected ? t("selected") : t("select")}
+                            {connectingDeviceId === device.id
+                              ? "CONNECTING..."
+                              : connectedDeviceId === device.id
+                                ? "CONNECTED ✓"
+                                : selected
+                                  ? t("selected")
+                                  : t("select")}
                           </Text>
                         </TouchableOpacity>
                       );
@@ -888,74 +1152,131 @@ export default function ProfileScreen() {
                   </View>
                 )}
 
-                <Text style={styles.wifiFieldLabel}>
-                  {t("wifiNetworkName")}
-                </Text>
+                {connectedDeviceId !== null &&
+                  connectedDeviceId === selectedDevice?.id && (
+                    <>
+                      <View style={styles.controllerConnectedBanner}>
+                        <Text style={styles.controllerConnectedText}>
+                          ✓ CONTROLLER CONNECTED
+                        </Text>
+                      </View>
 
-                <TextInput
-                  style={styles.modalInput}
-                  value={wifiSSID}
-                  onChangeText={setWifiSSID}
-                  placeholder={t("enterWifiNamePlaceholder")}
-                  placeholderTextColor="#8290A5"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  maxLength={32}
-                />
+                      <TouchableOpacity
+                        style={styles.qrScanButton}
+                        onPress={openWifiQRScanner}
+                        disabled={sendingCredentials}
+                      >
+                        <Text style={styles.qrScanButtonText}>
+                          ▦  Scan Wi-Fi QR Code
+                        </Text>
+                      </TouchableOpacity>
 
-                <Text style={styles.wifiFieldLabel}>
-                  {t("wifiPassword")}
-                </Text>
+                      <Text style={styles.wifiFieldLabel}>
+                        {t("wifiNetworkName")}
+                      </Text>
 
-                <View style={styles.passwordInputContainer}>
-                  <TextInput
-                    style={styles.passwordInput}
-                    value={wifiPassword}
-                    onChangeText={setWifiPassword}
-                    placeholder={t("enterWifiPassword")}
-                    placeholderTextColor="#8290A5"
-                    secureTextEntry={!showWifiPassword}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    maxLength={64}
-                  />
+                      <TextInput
+                        style={styles.modalInput}
+                        value={wifiSSID}
+                        onChangeText={setWifiSSID}
+                        placeholder={t("enterWifiNamePlaceholder")}
+                        placeholderTextColor="#8290A5"
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        maxLength={32}
+                      />
 
-                  <TouchableOpacity
-                    onPress={() =>
-                      setShowWifiPassword((value) => !value)
-                    }
-                    style={styles.showPasswordButton}
-                  >
-                    <Text style={styles.showPasswordText}>
-                      {showWifiPassword ? t("hide") : t("show")}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
+                      <Text style={styles.wifiFieldLabel}>
+                        {t("wifiPassword")}
+                      </Text>
 
-                <TouchableOpacity
-                  style={[
-                    styles.saveNameButton,
-                    sendingCredentials && styles.buttonDisabled,
-                  ]}
-                  onPress={sendWifiCredentials}
-                  disabled={sendingCredentials}
-                >
-                  {sendingCredentials ? (
-                    <ActivityIndicator color="#FFFFFF" />
-                  ) : (
-                    <Text style={styles.saveNameText}>
-                      {t("sendCredentials")}
-                    </Text>
+                      <View style={styles.passwordInputContainer}>
+                        <TextInput
+                          style={styles.passwordInput}
+                          value={wifiPassword}
+                          onChangeText={setWifiPassword}
+                          placeholder={t("enterWifiPassword")}
+                          placeholderTextColor="#8290A5"
+                          secureTextEntry={!showWifiPassword}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          maxLength={64}
+                        />
+
+                        <TouchableOpacity
+                          onPress={() =>
+                            setShowWifiPassword((value) => !value)
+                          }
+                          style={styles.showPasswordButton}
+                        >
+                          <Text style={styles.showPasswordText}>
+                            {showWifiPassword ? t("hide") : t("show")}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      <TouchableOpacity
+                        style={[
+                          styles.saveNameButton,
+                          sendingCredentials && styles.buttonDisabled,
+                        ]}
+                        onPress={sendWifiCredentials}
+                        disabled={sendingCredentials}
+                      >
+                        {sendingCredentials ? (
+                          <ActivityIndicator color="#FFFFFF" />
+                        ) : (
+                          <Text style={styles.saveNameText}>
+                            {t("sendCredentials")}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+
+                      <Text style={styles.wifiSecurityNote}>
+                        {t("wifiSecurityNote")}
+                      </Text>
+                    </>
                   )}
-                </TouchableOpacity>
 
-                <Text style={styles.wifiSecurityNote}>
-                  {t("wifiSecurityNote")}
-                </Text>
+                {/* QR SCANNER MODAL */}
+                <Modal
+                  visible={qrScannerVisible}
+                  animationType="slide"
+                  onRequestClose={() => setQrScannerVisible(false)}
+                >
+                  <View style={styles.qrScannerContainer}>
+                    <CameraView
+                      style={StyleSheet.absoluteFill}
+                      facing="back"
+                      barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+                      onBarcodeScanned={handleWifiQRScanned}
+                    />
+
+                    <View style={styles.qrScannerHeader}>
+                      <Text style={styles.qrScannerTitle}>
+                        Scan Wi-Fi QR Code
+                      </Text>
+                      <Text style={styles.qrScannerDescription}>
+                        Position the Wi-Fi QR code inside the scanning area.
+                      </Text>
+                    </View>
+
+                    <View style={styles.qrScannerFrame}>
+                      <View style={styles.qrScannerCorner} />
+                    </View>
+
+                    <TouchableOpacity
+                      style={styles.qrScannerCloseButton}
+                      onPress={() => setQrScannerVisible(false)}
+                    >
+                      <Text style={styles.qrScannerCloseText}>Cancel</Text>
+                    </TouchableOpacity>
+                  </View>
+                </Modal>
 
                 <TouchableOpacity
                   style={styles.cancelNameButton}
-                  onPress={() => setWifiModalVisible(false)}
+                  onPress={() => void closeWifiConfiguration()}
                   disabled={sendingCredentials}
                 >
                   <Text style={styles.cancelNameText}>
@@ -1000,6 +1321,96 @@ function ProfileItem({
 }
 
 const styles = StyleSheet.create({
+
+  controllerConnectedBanner: {
+    backgroundColor: "#153B2B",
+    borderWidth: 1,
+    borderColor: "#20D477",
+    borderRadius: 10,
+    padding: 12,
+    marginTop: 12,
+    marginBottom: 8,
+  },
+
+  controllerConnectedText: {
+    color: "#20D477",
+    fontWeight: "800",
+    fontSize: 12,
+    textAlign: "center",
+  },
+
+  qrScanButton: {
+  backgroundColor: "#203B5D",
+  borderWidth: 1,
+  borderColor: "#397FE8",
+  borderRadius: 11,
+  height: 48,
+  alignItems: "center",
+  justifyContent: "center",
+  marginBottom: 12,
+},
+
+qrScanButtonText: {
+  color: "#A9CCFF",
+  fontSize: 12,
+  fontWeight: "800",
+  letterSpacing: 0.5,
+},
+
+qrScannerContainer: {
+  flex: 1,
+  backgroundColor: "#101827",
+  justifyContent: "space-between",
+  alignItems: "center",
+},
+
+qrScannerHeader: {
+  width: "100%",
+  paddingTop: 65,
+  paddingHorizontal: 25,
+  alignItems: "center",
+},
+
+qrScannerTitle: {
+  color: "#FFFFFF",
+  fontSize: 22,
+  fontWeight: "800",
+},
+
+qrScannerDescription: {
+  color: "#D0D8E5",
+  fontSize: 13,
+  textAlign: "center",
+  marginTop: 10,
+},
+
+qrScannerFrame: {
+  width: 250,
+  height: 250,
+  borderWidth: 3,
+  borderColor: "#397FE8",
+  borderRadius: 20,
+  backgroundColor: "transparent",
+},
+
+qrScannerCorner: {
+  flex: 1,
+},
+
+qrScannerCloseButton: {
+  backgroundColor: "#397FE8",
+  paddingHorizontal: 55,
+  paddingVertical: 15,
+  borderRadius: 12,
+  marginBottom: 65,
+},
+
+qrScannerCloseText: {
+  color: "#FFFFFF",
+  fontWeight: "800",
+  fontSize: 14,
+},
+
   container: {
     flex: 1,
     backgroundColor: "#101827",

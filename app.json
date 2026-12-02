@@ -13,10 +13,8 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#101827",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "foregroundImage": "./assets/images/icon_app.png",
+        "backgroundColor": "#FFFFFF"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.abenamor.smarthome",
@@ -27,13 +25,22 @@
       "favicon": "./assets/images/favicon_app.png"
     },
     "plugins": [
+      
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "DARLINK needs camera access to scan Wi-Fi QR codes.",
+          "barcodeScannerEnabled": true
+        }
+      ],
+      
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#101827",
+          "backgroundColor": "#FFFFFF",
           "image": "./assets/images/splash.png",
-          "imageWidth": 200,
+          "imageWidth": 150,
           "resizeMode": "contain"
         }
       ],
